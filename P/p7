@@ -1,0 +1,527 @@
+# -*- coding: utf-8 -*-
+"""
+Proyecto 7 (PACD) · Nuevos descriptores espaciales para estimar el OSNR (16 GBd, 16-QAM, Nyquist-WDM, B2B)
+
+Un solo archivo que ejecuta todo el experimento:
+  1) extracción de descriptores por ventana de 10 000 símbolos  (clásicos, baseline Hist/KDE, 22 nuevos espaciales)
+  2) REGRESIÓN del OSNR (KNN-R, DT-R, SVR, MLP-R, XGB-R)
+  3) CLASIFICACIÓN en 4 rangos de OSNR (<=20, 20-25, 25-30, >30 dB) (KNN, Árbol, SVM-RBF, MLP, XGBoost)
+  4) análisis: importancia por permutación, simulación AWGN, alarma derivada, sensibilidad (opcional)
+
+Validación (idéntica en ambas tareas, mismos folds externos):
+  CV anidada. Externa: StratifiedGroupKFold(5), un grupo = un archivo, estratificada por rango de OSNR.
+  Interna: GroupKFold(3) por archivo para elegir hiperparámetros (MAE en regresión, F1 macro en clasificación).
+  Las predicciones de los 5 folds externos se concatenan para calcular las métricas; los IC remuestrean archivos.
+
+Uso:
+  python p7_osnr.py --root RUTA/3x16Gbaud_16QAM_B2B --out salida_p7          # extrae descriptores y corre todo
+  python p7_osnr.py --features salida_p7/features_16GBd.csv --out salida_p7        # reutiliza los descriptores
+  Opciones: --fast (mallas pequeñas, prueba rápida) · --sens (añade el análisis de sensibilidad) · --only reg|clf
+
+La carpeta raíz tiene subcarpetas 15GHz, 15p5GHz, ..., 18GHz y single_ch; cada CSV (I,Q) se llama ...consY<OSNR>dB....csv.
+"""
+import argparse, json, re, time, warnings, zipfile
+from pathlib import Path
+import numpy as np, pandas as pd
+import matplotlib; matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from scipy.signal import find_peaks
+from scipy.stats import gaussian_kde, kurtosis, skew, spearmanr
+from sklearn.neighbors import NearestNeighbors, KNeighborsRegressor, KNeighborsClassifier
+from sklearn.tree import DecisionTreeRegressor, DecisionTreeClassifier
+from sklearn.svm import SVR, SVC
+from sklearn.neural_network import MLPRegressor, MLPClassifier
+from sklearn.dummy import DummyClassifier
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler
+from sklearn.compose import TransformedTargetRegressor
+from sklearn.model_selection import GridSearchCV, GroupKFold, StratifiedGroupKFold
+from sklearn.metrics import (mean_absolute_error, r2_score, accuracy_score, balanced_accuracy_score,
+                             precision_recall_fscore_support, f1_score, confusion_matrix)
+warnings.filterwarnings("ignore")
+
+# ============================ CONFIGURACIÓN ============================
+N = 10_000                       # símbolos por ventana
+SEED = 42
+CBW = 17.6                       # (1+0.1)*16 GHz: separación < CBW = traslape
+OSNR_BINS = [0, 20, 25, 30, 100]  # rangos de OSNR (clases y regiones de error)
+CLASES = ["≤20", "20–25", "25–30", ">30"]
+GAMMAS = [20, 25, 30]            # umbrales de la alarma (coinciden con los bordes de clase)
+LEVELS = np.array([-3, -1, 1, 3])
+IDEAL = np.array([a + 1j * b for a in LEVELS for b in LEVELS])
+CLASSIC = ["EVM_dB", "M2M4_SNR_dB"]
+FS_COLORS = {"Clásicos": "#8A9692", "Baseline": "#2E6DA4", "Nuevos": "#DB7C2B", "Combinados": "#1F7A5A"}
+
+
+# ============================ 1) DESCRIPTORES ============================
+def nearest_16qam(r):
+    q = lambda x: np.clip(2 * np.round((x - 1) / 2) + 1, -3, 3)
+    return q(r.real) + 1j * q(r.imag)
+
+
+def classic_feats(w):
+    """Referencias del estado del arte: -20log10(EVM) y SNR por momentos M2M4 (kurtosis 16-QAM = 1.32)."""
+    s = nearest_16qam(w)
+    evm = np.sqrt(np.sum(np.abs(w - s) ** 2) / np.sum(np.abs(s) ** 2))
+    M2, M4 = np.mean(np.abs(w) ** 2), np.mean(np.abs(w) ** 4)
+    S = np.sqrt(max((2 * M2 ** 2 - M4) / (2 - 1.32), 1e-12))
+    Nn = max(M2 - S, 1e-9)
+    return {"EVM_dB": -20 * np.log10(evm), "M2M4_SNR_dB": 10 * np.log10(S / Nn)}
+
+
+def _peaks4(y):
+    for frac in (0.05, 0.02, 0.01, 0.0):
+        idx, pr = find_peaks(y, prominence=frac * y.max() if frac else None)
+        if len(idx) >= 4:
+            return np.sort(idx[np.argsort(pr["prominences"])[-4:]])
+    return None
+
+
+def _curve_feats(x, y, pre):
+    f, p = {}, _peaks4(y)
+    for k in range(1, 5):
+        f[f"{pre}_Ap{k}"] = y[p[k - 1]] if p is not None else np.nan      # altura del pico k
+        f[f"{pre}_Pp{k}"] = x[p[k - 1]] if p is not None else np.nan      # posición del pico k
+    f[f"{pre}_VP"] = (np.mean([y[p[i]:p[i + 1] + 1].min() / min(y[p[i]], y[p[i + 1]]) for i in range(3)])
+                      if p is not None else np.nan)                       # valle a pico medio
+    return f
+
+
+def baseline_feats(w, B=50):
+    """Baseline (36): histograma (B=50) y KDE de I y de Q; 4 picos (altura, posición) y valle/pico."""
+    f = {}
+    for ax, v in (("I", w.real), ("Q", w.imag)):
+        h, e = np.histogram(v, bins=B, density=True)
+        f.update(_curve_feats((e[:-1] + e[1:]) / 2, h, f"Hist{ax}"))
+        g = np.linspace(v.min() - 0.5, v.max() + 0.5, 600)
+        f.update(_curve_feats(g, gaussian_kde(v)(g), f"KDE{ax}"))
+    return f
+
+
+_PAIRS_MID = np.array([(a + b) / 2 for a in IDEAL for b in IDEAL
+                       if 0 < abs(a - b) < 2.1 and (a.real, a.imag) < (b.real, b.imag)])   # puntos medios entre vecinos
+
+
+def spatial_feats(w, K=10):
+    """22 descriptores NUEVOS calculados sobre el residuo e = r - s_hat en el plano IQ."""
+    f = {}
+    s = nearest_16qam(w); e = w - s; ae = np.abs(e)
+    ai, aq = np.abs(s.real), np.abs(s.imag)
+    corner, inner = (ai == 3) & (aq == 3), (ai == 1) & (aq == 1)
+    edge = ~corner & ~inner
+    rms = lambda m: np.sqrt(np.mean(ae[m] ** 2)) if m.sum() > 20 else np.nan
+    # (a) dispersión radial por tipo de punto (esquina / borde / interior) y cocientes
+    f["rad_corner"], f["rad_edge"], f["rad_inner"] = rms(corner), rms(edge), rms(inner)
+    f["rad_ratio_ci"], f["rad_ratio_ei"] = f["rad_corner"] / f["rad_inner"], f["rad_edge"] / f["rad_inner"]
+    # (b) forma de las nubes: anisotropía 1-lmin/lmax y coherencia de orientación
+    aniso, theta = [], []
+    for c in IDEAL:
+        m = s == c
+        if m.sum() >= 30:
+            ev, evec = np.linalg.eigh(np.cov(np.vstack([e[m].real, e[m].imag])))
+            aniso.append(1 - ev[0] / ev[1]); theta.append(np.arctan2(evec[1, 1], evec[0, 1]))
+    f["aniso_mean"], f["aniso_std"] = np.mean(aniso), np.std(aniso)
+    f["orient_coh"] = np.abs(np.mean(np.exp(2j * np.array(theta))))
+    # (c) concentración del residuo: radio de Chebyshev u, fracciones y forma del radio
+    u = np.maximum(np.abs(e.real), np.abs(e.imag))
+    f["u50"], f["u90"], f["u99"] = np.percentile(u, [50, 90, 99])
+    f["frac_u07"] = np.mean(u > 0.7)
+    f["frac_tail"] = np.mean(ae > 1.0)
+    f["frac_core"] = np.mean(ae < 0.5 * np.sqrt(np.mean(ae ** 2)))     # vale 0.221 si el residuo es gaussiano 2D
+    f["rad_kurt"], f["rad_skew"] = kurtosis(ae), skew(ae)
+    # (d) densidad local con K vecinos y valle/pico 2D entre nubes vecinas
+    P = np.c_[w.real, w.imag]
+    nn = NearestNeighbors(n_neighbors=K + 1).fit(P)
+    dk = nn.kneighbors(P)[0][:, K]
+    f["knn_mean"], f["knn_med"] = dk.mean(), np.median(dk)
+    f["knn_spread"] = np.percentile(dk, 90) / np.percentile(dk, 10)
+    dens = lambda Q: K / (np.pi * nn.kneighbors(np.c_[Q.real, Q.imag], n_neighbors=K)[0][:, -1] ** 2)
+    dc, dm = dens(IDEAL), dens(_PAIRS_MID)
+    f["vp2d_mean"], f["vp2d_max"] = dm.mean() / dc.mean(), dm.max() / dc.mean()
+    # (e) entropía normalizada de un histograma 2D de 40x40
+    H, _, _ = np.histogram2d(w.real, w.imag, bins=40, range=[[-5, 5], [-5, 5]])
+    p = H[H > 0] / H.sum()
+    f["ent2d"] = -np.sum(p * np.log(p)) / np.log(1600)
+    return f
+
+
+def parse_spacing(name):
+    if name == "single_ch":
+        return np.inf
+    m = re.fullmatch(r"(\d+)(?:p(\d+))?GHz", name)
+    if not m:
+        return None
+    return float(f"{m.group(1)}.{m.group(2)}") if m.group(2) else float(m.group(1))
+
+
+def parse_osnr(fname):
+    m = re.search(r"consY(\d+(?:[.p]\d+)?)dB", fname)
+    return float(m.group(1).replace("p", ".")) if m else np.nan
+
+
+def load_iq(path):
+    d = pd.read_csv(path); d.columns = ["I", "Q"] + list(d.columns[2:])
+    return (pd.to_numeric(d["I"], errors="coerce") + 1j * pd.to_numeric(d["Q"], errors="coerce")).dropna().to_numpy()
+
+
+def extract_features(root, out, log=print):
+    rows, t0 = [], time.time()
+    for folder in sorted(Path(root).iterdir()):
+        S = parse_spacing(folder.name) if folder.is_dir() else None
+        if S is None:
+            log("[omitida]", folder.name); continue
+        for f in sorted(folder.glob("*.csv")):
+            r = load_iq(f)
+            for j in range(len(r) // N):
+                w = r[j * N:(j + 1) * N]
+                rows.append(dict(file=f"{folder.name}/{f.name}", folder=folder.name, S=S, OSNR=parse_osnr(f.name), win=j,
+                                 **classic_feats(w), **baseline_feats(w), **spatial_feats(w)))
+        log(f"[ok] {folder.name}  ({time.time() - t0:.0f} s)")
+    DF = pd.DataFrame(rows); DF.to_csv(Path(out) / "features_16GBd.csv", index=False)
+    return DF
+
+
+def feature_sets(DF):
+    base = [c for c in DF.columns if c.startswith(("HistI_", "HistQ_", "KDEI_", "KDEQ_"))]
+    new = ["rad_corner", "rad_edge", "rad_inner", "rad_ratio_ci", "rad_ratio_ei", "aniso_mean", "aniso_std",
+           "orient_coh", "u50", "u90", "u99", "frac_u07", "frac_tail", "frac_core", "rad_kurt", "rad_skew",
+           "knn_mean", "knn_med", "knn_spread", "vp2d_mean", "vp2d_max", "ent2d"]
+    assert len(base) == 36 and len(new) == 22 and all(c in DF.columns for c in new)
+    return {"Clásicos": CLASSIC, "Baseline": base, "Nuevos": new, "Combinados": base + new}
+
+
+# ============================ 2) MODELOS ============================
+def _pre():
+    return [("imp", SimpleImputer(strategy="median")), ("sc", StandardScaler())]
+
+
+def reg_models(fast=False):
+    from xgboost import XGBRegressor
+    ttr = lambda reg: TransformedTargetRegressor(regressor=reg, transformer=StandardScaler())
+    return {
+        "KNN-R": (Pipeline(_pre() + [("m", KNeighborsRegressor())]),
+                  {"m__n_neighbors": [3, 7] if fast else [3, 7, 15], "m__weights": ["uniform", "distance"]}),
+        "DT-R": (Pipeline(_pre() + [("m", DecisionTreeRegressor(random_state=SEED))]),
+                 {"m__max_depth": [3, 6] if fast else [3, 5, 8, None], "m__min_samples_leaf": [1, 10] if fast else [1, 5, 15]}),
+        "SVR": (Pipeline(_pre() + [("m", ttr(SVR()))]),
+                {"m__regressor__C": [1, 10] if fast else [1, 10, 100],
+                 "m__regressor__gamma": ["scale", 0.01] if fast else ["scale", 0.01, 0.1]}),
+        "MLP-R": (Pipeline(_pre() + [("m", ttr(MLPRegressor(max_iter=500, early_stopping=True, random_state=SEED)))]),
+                  {"m__regressor__hidden_layer_sizes": [(32,), (64, 32)], "m__regressor__learning_rate_init": [1e-3, 1e-2]}),
+        "XGB-R": (Pipeline(_pre() + [("m", XGBRegressor(subsample=0.8, colsample_bytree=0.8, random_state=SEED, verbosity=0, n_jobs=1))]),
+                  {"m__max_depth": [3, 5], "m__learning_rate": [0.1] if fast else [0.05, 0.1],
+                   "m__n_estimators": [200] if fast else [200, 400]}),
+    }
+
+
+def clf_models(fast=False):
+    from xgboost import XGBClassifier
+    return {
+        "KNN": (KNeighborsClassifier(), {"clf__n_neighbors": [3, 7, 15] if fast else [3, 5, 7, 11, 15],
+                                         "clf__weights": ["uniform", "distance"]}),
+        "Árbol": (DecisionTreeClassifier(random_state=SEED),
+                  {"clf__max_depth": [3, 5, None] if fast else [2, 3, 4, 5, 8, None], "clf__min_samples_leaf": [1, 5, 10]}),
+        "SVM": (SVC(kernel="rbf"), {"clf__C": [1, 10, 100] if fast else [0.1, 1, 10, 100],
+                                    "clf__gamma": ["scale", 0.01, 0.1] if fast else ["scale", 0.001, 0.01, 0.1, 1]}),
+        "MLP": (MLPClassifier(max_iter=800 if fast else 1500, early_stopping=True, random_state=SEED),
+                {"clf__hidden_layer_sizes": [(32,), (64,)] if fast else [(32,), (64,), (64, 32)], "clf__alpha": [1e-4, 1e-2]}),
+        "XGBoost": (XGBClassifier(n_estimators=150, eval_metric="mlogloss", random_state=SEED, n_jobs=1, verbosity=0),
+                    {"clf__max_depth": [2, 3] if fast else [2, 3, 4], "clf__learning_rate": [0.05, 0.1]}),
+    }
+
+
+def outer_folds(DF, ycls, groups):
+    """Mismos 5 folds externos para regresión y clasificación (archivos completos, estratificados por rango)."""
+    return list(StratifiedGroupKFold(5, shuffle=True, random_state=SEED).split(DF, ycls, groups))
+
+
+# ============================ 3) REGRESIÓN ============================
+def run_regression(DF, FS, folds, out, fast=False, log=print):
+    y, grp = DF.OSNR.to_numpy(), DF.file.to_numpy()
+    preds, params, fitted, t0 = [], [], {}, time.time()
+    for fold, (tr, te) in enumerate(folds):
+        assert not set(grp[tr]) & set(grp[te])                                        # sin fuga: archivos disjuntos
+        for fs, cols in FS.items():
+            for name, (pipe, grid) in reg_models(fast).items():
+                gs = GridSearchCV(pipe, grid, cv=GroupKFold(3), scoring="neg_mean_absolute_error", n_jobs=-1)
+                gs.fit(DF.loc[tr, cols], y[tr], groups=grp[tr])
+                preds.append(pd.DataFrame(dict(idx=te, fold=fold, fset=fs, modelo=name, y=y[te], pred=gs.predict(DF.loc[te, cols]))))
+                params.append(dict(fold=fold, fset=fs, modelo=name, params=str(gs.best_params_)))
+                fitted[(fold, fs, name)] = (gs.best_estimator_, te)
+        log(f"[regresión] fold externo {fold + 1}/5 ({time.time() - t0:.0f} s)")
+    P = pd.concat(preds, ignore_index=True).join(DF[["folder", "S", "file"]], on="idx")
+    P["err"] = (P.pred - P.y).abs()
+    P.to_csv(out / "reg_predicciones_outer.csv", index=False)
+    pd.DataFrame(params).to_csv(out / "reg_hiperparametros_por_fold.csv", index=False)
+
+    G = P.groupby(["fset", "modelo"]).apply(lambda g: pd.Series(dict(
+        MAE=g.err.mean(), RMSE=np.sqrt(((g.pred - g.y) ** 2).mean()), R2=r2_score(g.y, g.pred))))
+    fm = P.groupby(["fset", "modelo", "fold"]).err.mean().groupby(["fset", "modelo"]).agg(["mean", "std"]).rename(
+        columns={"mean": "MAE_fold_media", "std": "MAE_fold_std"})
+    G = G.join(fm).round(3); G.to_csv(out / "reg_tabla_global.csv")
+    T = G.MAE.unstack("modelo").loc[list(FS)]; T.round(3).to_csv(out / "reg_tabla_MAE_compacta.csv")
+    log("\n=== REGRESIÓN · MAE (dB), outer-test ===\n" + T.round(2).to_string())
+
+    # figura: MAE por conjunto y modelo
+    fig, ax = plt.subplots(figsize=(8, 3.4)); w = 0.16
+    for i, m in enumerate(T.columns):
+        ax.bar(np.arange(len(T)) + (i - 2) * w, T[m], w, label=m)
+    ax.set_xticks(range(len(T))); ax.set_xticklabels(T.index); ax.set_ylabel("MAE (dB)"); ax.legend(fontsize=7, ncol=5); ax.grid(alpha=.3, axis="y")
+    fig.tight_layout(); fig.savefig(out / "fig_reg_mae_modelos.png", dpi=200); plt.close(fig)
+
+    # error por condición (modelo = mejor con Combinados)
+    best_comb = G.loc["Combinados"].MAE.idxmin()
+    P["OSNR_bin"] = pd.cut(P.y, OSNR_BINS)
+    S_tab = P[P.modelo == best_comb].pivot_table(index="folder", columns="fset", values="err", aggfunc="mean").round(3)[list(FS)]
+    O_tab = P[P.modelo == best_comb].pivot_table(index="OSNR_bin", columns="fset", values="err", aggfunc="mean", observed=True).round(3)[list(FS)]
+    S_tab.to_csv(out / "reg_mae_por_separacion.csv"); O_tab.to_csv(out / "reg_mae_por_osnr.csv")
+    fig, axs = plt.subplots(1, 2, figsize=(10, 3.4))
+    S_tab.plot(kind="bar", ax=axs[0], legend=False, color=[FS_COLORS[c] for c in S_tab.columns]); axs[0].set_ylabel("MAE (dB)"); axs[0].set_title("por separación")
+    O_tab.plot(kind="bar", ax=axs[1], color=[FS_COLORS[c] for c in O_tab.columns]); axs[1].set_title("por región de OSNR")
+    fig.tight_layout(); fig.savefig(out / "fig_reg_mae_condiciones.png", dpi=200); plt.close(fig)
+
+    # estimado vs real
+    fig, axs = plt.subplots(1, 2, figsize=(8.4, 3.6), sharex=True, sharey=True)
+    for ax, fs in zip(axs, ["Baseline", "Combinados"]):
+        g = P[(P.fset == fs) & (P.modelo == best_comb)]
+        ax.scatter(g.y, g.pred, s=6, alpha=.5, c=np.where(g.folder == "single_ch", "C1", "C0"))
+        lo, hi = g.y.min() - 1, g.y.max() + 1; ax.plot([lo, hi], [lo, hi], "k--", lw=.7)
+        ax.set_title(f"{fs} · {best_comb} · MAE={g.err.mean():.2f} dB", fontsize=8); ax.set_xlabel("OSNR real (dB)"); ax.grid(alpha=.3)
+    axs[0].set_ylabel("OSNR estimado (dB)")
+    fig.tight_layout(); fig.savefig(out / "fig_reg_estimado_vs_real.png", dpi=200); plt.close(fig)
+    return P, G, fitted, best_comb
+
+
+def permutation_importance(DF, FS, fitted, best_comb, out, log=print):
+    """Importancia por permutación (aumento del MAE) sobre el outer-test, modelo con Combinados."""
+    rng = np.random.default_rng(SEED); y = DF.OSNR.to_numpy()
+    cols = FS["Baseline"] + FS["Nuevos"]; feat = {c: [] for c in cols}
+    for fold in range(5):
+        est, te = fitted[(fold, "Combinados", best_comb)]
+        X = DF.loc[te, cols].reset_index(drop=True); yy = y[te]; base = mean_absolute_error(yy, est.predict(X))
+        for c in cols:
+            d = []
+            for _ in range(5):
+                Xp = X.copy(); Xp[c] = rng.permutation(X[c].to_numpy()); d.append(mean_absolute_error(yy, est.predict(Xp)) - base)
+            feat[c].append(np.mean(d))
+    IMP = pd.DataFrame({"descriptor": cols, "delta_MAE": [np.mean(feat[c]) for c in cols], "std_folds": [np.std(feat[c]) for c in cols],
+                        "grupo": ["nuevo" if c in FS["Nuevos"] else "baseline" for c in cols]}).sort_values("delta_MAE", ascending=False)
+    IMP.to_csv(out / "reg_importancia_permutacion.csv", index=False)
+    top = IMP.head(15)[::-1]
+    fig, ax = plt.subplots(figsize=(5.4, 4))
+    ax.barh(top.descriptor, top.delta_MAE, xerr=top.std_folds, color=np.where(top.grupo == "nuevo", "#DB7C2B", "#2E6DA4"))
+    ax.set_xlabel("aumento de MAE (dB)"); ax.set_title("naranja: nuevos · azul: baseline", fontsize=8); ax.grid(alpha=.3, axis="x")
+    fig.tight_layout(); fig.savefig(out / "fig_reg_importancia.png", dpi=200); plt.close(fig)
+    log("\n=== Importancia por permutación (top 6) ===\n" + IMP.head(6).round(3).to_string(index=False))
+
+
+def awgn_simulation(DF, out):
+    """Control: descriptores bajo ruido gaussiano puro vs datos reales (frac_core, rad_skew frente a -20log10(EVM))."""
+    rng = np.random.default_rng(SEED); sim = []
+    for snr in np.arange(9, 27, 1.5):
+        for _ in range(3):
+            s = rng.choice(LEVELS, N) + 1j * rng.choice(LEVELS, N)
+            sg = np.sqrt(10 / 10 ** (snr / 10) / 2)
+            w = s + rng.normal(0, sg, N) + 1j * rng.normal(0, sg, N)
+            f = spatial_feats(w); f.update(classic_feats(w)); f["snr"] = snr; sim.append(f)
+    SIM = pd.DataFrame(sim); SIM.to_csv(out / "simulacion_awgn.csv", index=False)
+    fig, axs = plt.subplots(1, 2, figsize=(10, 3.8))
+    for ax, c in zip(axs, ["frac_core", "rad_skew"]):
+        ax.scatter(DF.EVM_dB, DF[c], s=10, alpha=.4, label="datos reales")
+        g = SIM.groupby("snr")[["EVM_dB", c]].mean(); ax.plot(g.EVM_dB, g[c], "k-o", ms=4, label="simulación AWGN")
+        ax.set_xlabel("−20 log10(EVM) (dB)"); ax.set_ylabel(c); ax.grid(alpha=.3)
+    axs[0].axhline(0.221, ls="--", c="gray", lw=.8); axs[0].legend(fontsize=8)
+    fig.tight_layout(); fig.savefig(out / "fig_awgn_simulacion.png", dpi=200); plt.close(fig)
+
+
+def correlations(DF, FS, out):
+    rows = []
+    for c in FS["Nuevos"] + FS["Baseline"] + CLASSIC:
+        ok = DF[c].notna(); sc = DF[(DF.folder == "single_ch") & ok]
+        grupo = "nuevo" if c in FS["Nuevos"] else ("baseline" if c in FS["Baseline"] else "clásico")
+        rows.append(dict(descriptor=c, grupo=grupo, spearman_todos=spearmanr(DF.loc[ok, c], DF.loc[ok, "OSNR"])[0],
+                         spearman_single_ch=spearmanr(sc[c], sc["OSNR"])[0] if len(sc) > 5 else np.nan))
+    pd.DataFrame(rows).to_csv(out / "correlacion_osnr.csv", index=False)
+
+
+def sensitivity(DF, FS, out, fast=False, log=print):
+    """Repite la regresión en subconjuntos (sin canal único, solo canal único, OSNR<=30) con SVR, MLP-R y XGB-R."""
+    SCEN = {"Todos": lambda d: d, "Sin canal único": lambda d: d[d.folder != "single_ch"],
+            "Solo canal único": lambda d: d[d.folder == "single_ch"], "OSNR ≤ 30 dB": lambda d: d[d.OSNR <= 30]}
+    rows = []
+    for sc, f in SCEN.items():
+        d = f(DF).reset_index(drop=True); yy, gg = d.OSNR.to_numpy(), d.file.to_numpy()
+        yb = pd.cut(d.OSNR, OSNR_BINS, labels=False).to_numpy()
+        sp = list(StratifiedGroupKFold(5, shuffle=True, random_state=SEED).split(d, yb, gg))
+        for fs, cols in FS.items():
+            for name, (pipe, grid) in reg_models(fast).items():
+                if name not in ("SVR", "MLP-R", "XGB-R"):
+                    continue
+                err = np.zeros(len(d))
+                for tr, te in sp:
+                    gs = GridSearchCV(pipe, grid, cv=GroupKFold(3), scoring="neg_mean_absolute_error", n_jobs=-1)
+                    gs.fit(d.loc[tr, cols], yy[tr], groups=gg[tr]); err[te] = np.abs(gs.predict(d.loc[te, cols]) - yy[te])
+                rows.append(dict(escenario=sc, archivos=d.file.nunique(), conjunto=fs, modelo=name, MAE=err.mean()))
+        log(f"[sensibilidad] {sc} listo")
+    pd.DataFrame(rows).to_csv(out / "reg_sensibilidad.csv", index=False)
+
+
+# ============================ 4) CLASIFICACIÓN ============================
+def run_classification(DF, FS, ycls, folds, out, fast=False, log=print):
+    groups = DF.file.to_numpy(); rows, hp = [], []
+    fold_of = np.empty(len(DF), int)
+    for k, (_, te) in enumerate(folds):
+        fold_of[te] = k
+    for fs, cols in FS.items():
+        X = DF[cols].to_numpy()
+        for name, (clf, grid) in clf_models(fast).items():
+            pred = np.full(len(DF), -1)
+            for k, (tr, te) in enumerate(folds):
+                pipe = Pipeline([("sc", StandardScaler()), ("clf", clf)])
+                gs = GridSearchCV(pipe, grid, cv=GroupKFold(3), scoring="f1_macro", n_jobs=-1)
+                gs.fit(X[tr], ycls[tr], groups=groups[tr]); pred[te] = gs.predict(X[te])
+                hp.append(dict(fset=fs, modelo=name, fold=k, params=json.dumps({a.replace("clf__", ""): str(b) for a, b in gs.best_params_.items()})))
+            rows.append(pd.DataFrame(dict(idx=np.arange(len(DF)), fset=fs, modelo=name, y=ycls, pred=pred, fold=fold_of)))
+            log(f"[clasificación] {fs:11s} {name:8s} F1 macro = {f1_score(ycls, pred, average='macro'):.3f}")
+    pred = np.full(len(DF), -1)
+    for tr, te in folds:
+        pred[te] = DummyClassifier(strategy="most_frequent").fit(np.zeros((len(tr), 1)), ycls[tr]).predict(np.zeros((len(te), 1)))
+    rows.append(pd.DataFrame(dict(idx=np.arange(len(DF)), fset="—", modelo="Mayoritaria", y=ycls, pred=pred, fold=fold_of)))
+    P = pd.concat(rows, ignore_index=True)
+    P.to_csv(out / "clf_predicciones_outer.csv", index=False); pd.DataFrame(hp).to_csv(out / "clf_hiperparametros_por_fold.csv", index=False)
+    return P
+
+
+def cls_metrics(y, p):
+    pr, rc, f1, _ = precision_recall_fscore_support(y, p, labels=[0, 1, 2, 3], average="macro", zero_division=0)
+    return dict(Acc=accuracy_score(y, p), BalAcc=balanced_accuracy_score(y, p), Prec=pr, Rec=rc, F1=f1,
+                Adj=np.mean(np.abs(y - p) <= 1), MAEcls=np.mean(np.abs(y - p)))   # Adj: a un rango o menos del real
+
+
+def cls_summary(P):
+    out = []
+    for (fs, mo), g in P.groupby(["fset", "modelo"]):
+        r = dict(fset=fs, modelo=mo, **cls_metrics(g.y.to_numpy(), g.pred.to_numpy()))
+        pf = pd.DataFrame([cls_metrics(h.y.to_numpy(), h.pred.to_numpy()) for _, h in g.groupby("fold")])
+        r["Acc_std_folds"], r["F1_std_folds"] = pf.Acc.std(), pf.F1.std()
+        out.append(r)
+    return pd.DataFrame(out)
+
+
+def boot_by_file(P, DF, model, a, b, n=1000):
+    """IC 95% de F1macro(a) - F1macro(b) remuestreando archivos completos."""
+    rng = np.random.default_rng(SEED)
+    pa = P[(P.fset == a) & (P.modelo == model)].set_index("idx").sort_index()
+    pb = P[(P.fset == b) & (P.modelo == model)].set_index("idx").sort_index()
+    files = DF.file.to_numpy(); uf = np.unique(files); by = {f: np.where(files == f)[0] for f in uf}
+    d = []
+    for _ in range(n):
+        ii = np.concatenate([by[f] for f in rng.choice(uf, len(uf))])
+        d.append(f1_score(pa.y.to_numpy()[ii], pa.pred.to_numpy()[ii], average="macro", labels=[0, 1, 2, 3])
+                 - f1_score(pb.y.to_numpy()[ii], pb.pred.to_numpy()[ii], average="macro", labels=[0, 1, 2, 3]))
+    return dict(modelo=model, comparacion=f"{a} − {b}", dif_F1=float(np.mean(d)),
+                ic_low=float(np.percentile(d, 2.5)), ic_high=float(np.percentile(d, 97.5)))
+
+
+def classification_outputs(P, DF, out, Preg=None, fast=False):
+    S = cls_summary(P); S.to_csv(out / "clf_tabla_global.csv", index=False)
+    fsets, models = list(FS_COLORS), [m for m in S.modelo.unique() if m != "Mayoritaria"]
+    # F1 macro por modelo y conjunto
+    fig, ax = plt.subplots(figsize=(8, 3.8)); w = 0.2
+    for i, fs in enumerate(fsets):
+        ax.bar(np.arange(len(models)) + (i - 1.5) * w, [S[(S.fset == fs) & (S.modelo == m)].F1.iloc[0] for m in models], w, label=fs, color=FS_COLORS[fs])
+    ax.axhline(S[S.modelo == "Mayoritaria"].F1.iloc[0], color="k", ls="--", lw=1, label="Mayoritaria")
+    ax.set_xticks(range(len(models))); ax.set_xticklabels(models); ax.set_ylabel("F1 macro (4 clases)"); ax.set_ylim(0, 1); ax.legend(ncol=5, fontsize=8); ax.grid(axis="y", alpha=.3)
+    fig.tight_layout(); fig.savefig(out / "fig_clf_f1_modelos.png", dpi=200); plt.close(fig)
+    # matriz de confusión con un modelo FIJO (SVM) para todos los conjuntos: no se elige con el outer-test
+    fig, axs = plt.subplots(1, 4, figsize=(12, 3.2)); rec = []
+    for ax, fs in zip(axs, fsets):
+        g = P[(P.fset == fs) & (P.modelo == "SVM")]
+        cm = confusion_matrix(g.y, g.pred, labels=[0, 1, 2, 3], normalize="true"); ax.imshow(cm, cmap="Blues", vmin=0, vmax=1)
+        for i in range(4):
+            for j in range(4):
+                ax.text(j, i, f"{cm[i, j]:.2f}", ha="center", va="center", fontsize=8, color="w" if cm[i, j] > .5 else "k")
+        ax.set_xticks(range(4)); ax.set_yticks(range(4)); ax.set_xticklabels(CLASES, fontsize=7); ax.set_yticklabels(CLASES, fontsize=7)
+        ax.set_title(f"{fs} · SVM", fontsize=9); ax.set_xlabel("predicha (dB)", fontsize=8)
+        pr, rc, f1, sp = precision_recall_fscore_support(g.y, g.pred, labels=[0, 1, 2, 3], zero_division=0)
+        for k in range(4):
+            rec.append(dict(fset=fs, modelo="SVM", clase=CLASES[k], precision=pr[k], recall=rc[k], f1=f1[k], soporte=int(sp[k])))
+    axs[0].set_ylabel("real (dB)", fontsize=8)
+    fig.tight_layout(); fig.savefig(out / "fig_clf_confusion_svm.png", dpi=200); plt.close(fig)
+    pd.DataFrame(rec).to_csv(out / "clf_por_clase_svm.csv", index=False)
+    # bootstrap por archivo
+    bs = [boot_by_file(P, DF, m, a, b, n=500 if fast else 1000) for m in models
+          for a, b in [("Nuevos", "Baseline"), ("Combinados", "Baseline"), ("Nuevos", "Clásicos")]]
+    pd.DataFrame(bs).to_csv(out / "clf_bootstrap_dif_F1.csv", index=False)
+    return S
+
+
+def alarm_comparison(Pclf, Preg, out, model_clf="SVM", model_reg="SVR"):
+    """Alarma 'degradado' (OSNR <= γ): desde el clasificador (clase predicha) y desde la regresión (SVR con umbral)."""
+    rows = []
+    for fs in FS_COLORS:
+        g = Pclf[(Pclf.fset == fs) & (Pclf.modelo == model_clf)]
+        r = Preg[(Preg.fset == fs) & (Preg.modelo == model_reg)]
+        for k, gam in enumerate(GAMMAS):
+            for origen, yt, yp in (("clasificador 4 clases (SVM)", g.y <= k, g.pred <= k), ("regresión SVR con umbral", r.y <= gam, r.pred <= gam)):
+                rows.append(dict(origen=origen, fset=fs, gamma=gam, prevalencia=float(np.mean(yt)), F1=f1_score(yt.astype(int), yp.astype(int))))
+    pd.DataFrame(rows).to_csv(out / "alarma_clasificador_vs_regresion.csv", index=False)
+    # regresión discretizada con los mismos cortes del clasificador
+    d = []
+    for fs in FS_COLORS:
+        r = Preg[(Preg.fset == fs) & (Preg.modelo == model_reg)]
+        d.append(dict(fset=fs, **cls_metrics(pd.cut(r.y, OSNR_BINS, labels=False).to_numpy(),
+                                             pd.cut(r.pred, [-1e9, 20, 25, 30, 1e9], labels=False).to_numpy())))
+    pd.DataFrame(d).to_csv(out / "clf_regresion_discretizada.csv", index=False)
+
+
+# ============================ MAIN ============================
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--root", help="carpeta con la base experimental (subcarpetas 15GHz, ..., single_ch)")
+    ap.add_argument("--features", help="features_16GBd.csv ya calculado (omite la extracción)")
+    ap.add_argument("--out", default="salida_p7"); ap.add_argument("--fast", action="store_true")
+    ap.add_argument("--sens", action="store_true", help="incluye el análisis de sensibilidad (tarda más)")
+    ap.add_argument("--only", choices=["reg", "clf"], help="ejecuta solo una de las dos tareas")
+    a = ap.parse_args()
+    out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
+
+    if a.features:
+        DF = pd.read_csv(a.features)
+    elif (out / "features_16GBd.csv").exists():
+        DF = pd.read_csv(out / "features_16GBd.csv")
+    else:
+        assert a.root, "indica --root (datos crudos) o --features (CSV de descriptores)"
+        DF = extract_features(a.root, out)
+    DF = DF.reset_index(drop=True); DF.to_csv(out / "features_16GBd.csv", index=False)
+    FS = feature_sets(DF)
+    ycls = pd.cut(DF.OSNR, OSNR_BINS, labels=False).to_numpy().astype(int)
+    folds = outer_folds(DF, ycls, DF.file.to_numpy())
+    print(f"Ventanas {len(DF)} | archivos {DF.file.nunique()} | OSNR {DF.OSNR.min()}-{DF.OSNR.max()} dB | "
+          f"clásicos {len(FS['Clásicos'])} · baseline {len(FS['Baseline'])} · nuevos {len(FS['Nuevos'])}")
+    pd.DataFrame(dict(clase=CLASES, ventanas=[(ycls == k).sum() for k in range(4)],
+                      archivos=[DF[ycls == k].file.nunique() for k in range(4)])).to_csv(out / "clf_conteo_clases.csv", index=False)
+
+    Preg = Pclf = None
+    if a.only != "clf":
+        Preg, G, fitted, best_comb = run_regression(DF, FS, folds, out, a.fast)
+        correlations(DF, FS, out); permutation_importance(DF, FS, fitted, best_comb, out); awgn_simulation(DF, out)
+        if a.sens:
+            sensitivity(DF, FS, out, a.fast)
+    if a.only != "reg":
+        Pclf = run_classification(DF, FS, ycls, folds, out, a.fast)
+        S = classification_outputs(Pclf, DF, out, fast=a.fast)
+        print("\n=== CLASIFICACIÓN · F1 macro (outer-test) ===")
+        print(S[S.modelo != "Mayoritaria"].pivot(index="fset", columns="modelo", values="F1").loc[list(FS_COLORS)].round(3).to_string())
+    if Preg is not None and Pclf is not None:
+        alarm_comparison(Pclf, Preg, out)
+    zp = out.parent / f"{out.name}.zip"
+    with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
+        for f in sorted(out.glob("*")):
+            z.write(f, f.name)
+    print(f"\nListo. Resultados en {out}/ y {zp}")
+
+
+if __name__ == "__main__":
+    main()
